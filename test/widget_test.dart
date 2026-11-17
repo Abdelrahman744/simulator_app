@@ -5,7 +5,7 @@ import 'package:resilient_app/main.dart';
 
 void main() {
   testWidgets('shows the resilient app controls', (WidgetTester tester) async {
-    await tester.pumpWidget(const ResilientApp());
+    await tester.pumpWidget(const MaterialApp(home: HomePage()));
     await tester.pump();
 
     expect(find.text('Resilient App Lab'), findsOneWidget);
