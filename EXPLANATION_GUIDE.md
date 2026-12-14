@@ -259,11 +259,11 @@ res.end(gzipped);
 
 # 5. The Flutter Side: Deep Dive into `lib/main.dart`
 
-`lib/main.dart` is organized cleanly into four sections:
+`lib/main.dart` is organized cleanly into four simple sections:
 1. **Constants**: `requestTimeout`, `maxAttempts`, `slowThreshold`.
-2. **Failure Taxonomy**: An enum `FailureKind` and a single translator function `describe()`.
+2. **Exception Handling**: A lightweight `ServerException` class.
 3. **App & State Management**: `ResilientApp`, `HomePage`, and `_HomePageState`.
-4. **Presentation Sub-Widgets**: Small, focused widgets for each part of the screen.
+4. **Readable UI**: A straightforward widget hierarchy directly in `build()`.
 
 ---
 

@@ -1,16 +1,20 @@
-// lib/main.dart — Resilient App Lab (simplified)
+// lib/main.dart — Performance & Energy Lab (Week 12)
 //
-// What this app teaches:
-//   1. Check connectivity before calling the server
-//   2. Use a timeout so we never wait forever
-//   3. Retry with backoff (wait 1s, then 2s) only when retrying makes sense
-//   4. Show friendly messages instead of raw errors
+// One screen, two modes. Switch between them and compare the server counters.
+//
+//   Technique      NAIVE                        OPTIMIZED
+//   ------------   --------------------------   ----------------------------
+//   Fields         everything                   only id, title, category
+//   Compression    none                         gzip
+//   List loading   all 60 items at once         10 per page, as you scroll
+//   Images         400 x 400                    64 x 64 thumbnails
+//   Likes          one request per tap          batches of 5, or every 5 s
+//
+// Only one package is needed:  flutter pub add http
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
-import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
@@ -21,21 +25,29 @@ const serverUrl = String.fromEnvironment(
   defaultValue: 'http://10.0.2.2:8080',
 );
 
-const requestTimeout = Duration(seconds: 5);
-const maxAttempts = 3;
-const modes = ['normal', 'slow', 'flaky', 'hangs'];
+// ── Settings you can play with ──────────────────────────────────────────────
+const pageSize = 10; // optimized: items per page
+const batchSize = 5; // optimized: send likes when this many are waiting...
+const batchInterval = Duration(seconds: 5); // ...or when this much time passes
+const requestTimeout = Duration(seconds: 15);
 
-// A failed request: a friendly message + whether trying again could help.
-class LoadError implements Exception {
-  final String message;
-  final bool canRetry;
-  LoadError(this.message, {required this.canRetry});
+class Item {
+  final int id;
+  final String title;
+  final String category;
+  final String? description; // null in optimized mode (we did not ask for it)
+
+  Item.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as int,
+      title = json['title'] as String,
+      category = json['category'] as String,
+      description = json['description'] as String?;
 }
 
 void main() => runApp(
   MaterialApp(
-    title: 'Resilient App Lab',
-    theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
+    title: 'Performance Lab',
+    theme: ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true),
     home: const HomePage(),
   ),
 );
@@ -47,296 +59,353 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
-  String _mode = 'normal';
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+  bool _optimized = false; // false = Naive, true = Optimized
+
+  // list state
+  final List<Item> _items = [];
   bool _loading = false;
-  String _status = ''; // "Loading...", "Retrying in 2s...", "Cancelled."
-  String? _error; // friendly error message, null = no error
-  Map<String, dynamic>? _data; // last successful result
+  bool _hasMore = true; // optimized: are there more pages?
+  final ScrollController _scroll = ScrollController();
 
-  // Each Load tap gets a number. Cancel (or leaving the screen) bumps the
-  // counter, so an old load can tell "I was cancelled" and stop quietly.
-  int _runId = 0;
-  http.Client? _client;
-  Timer? _slowTimer;
-  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  // likes state
+  final Set<int> _liked = {}; // ids the user tapped
+  final List<int> _pendingLikes = []; // optimized: waiting to be sent
+  Timer? _flushTimer;
 
+  // server counters (null until "Refresh stats" is tapped)
+  Map<String, dynamic>? _stats;
+
+  // ── start / stop ─────────────────────────────────────────────────────────
   @override
   void initState() {
     super.initState();
-    _syncModeFromServer();
-    _connectivitySub = Connectivity().onConnectivityChanged.listen((results) {
-      final online = results.any((r) => r != ConnectivityResult.none);
-      if (online && _error != null && !_loading) {
-        _load(); // auto-retry when network returns!
-      }
-    });
+    WidgetsBinding.instance.addObserver(this); // to notice "app went to background"
+    _scroll.addListener(_onScroll);
   }
 
   @override
   void dispose() {
-    _runId++; // stops any load still running
-    _client?.close();
-    _slowTimer?.cancel();
-    _connectivitySub?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _flushTimer?.cancel();
+    _scroll.dispose();
     super.dispose();
   }
 
-  // ── Talking to the server ───────────────────────────────────────────────
-
-  // Ask the server which mode it is in, so the dropdown matches (optional).
-  Future<void> _syncModeFromServer() async {
-    try {
-      final res = await http
-          .get(Uri.parse('$serverUrl/mode'))
-          .timeout(const Duration(seconds: 3));
-      final mode = jsonDecode(res.body)['mode'];
-      if (modes.contains(mode) && mounted) setState(() => _mode = mode);
-    } catch (_) {
-      // Not important, ignore.
-    }
+  // Flush rule 3: when the app goes to the background, send what is waiting.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) _flushLikes();
   }
 
-  // Tell the server to switch mode. No retry: one try is enough.
-  Future<void> _changeMode(String mode) async {
-    setState(() => _mode = mode);
+  void _toast(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  // ── Loading the list ─────────────────────────────────────────────────────
+
+  // The "Load items" button: start again from the top.
+  void _startLoad() {
+    setState(() {
+      _items.clear();
+      _hasMore = true;
+    });
+    _loadItems();
+  }
+
+  // Optimized only: when the user scrolls near the end, load the next page.
+  void _onScroll() {
+    if (!_optimized || _loading || !_hasMore || !_scroll.hasClients) return;
+    if (_scroll.position.extentAfter < 300) _loadItems();
+  }
+
+  Future<void> _loadItems() async {
+    if (_loading) return;
+    setState(() => _loading = true);
+
+    // Build the request. THIS is where the two modes differ.
+    final Uri uri;
+    final Map<String, String> headers;
+    if (_optimized) {
+      uri = Uri.parse('$serverUrl/items').replace(
+        queryParameters: {
+          'fields': 'id,title,category', // only what the list needs
+          'offset': '${_items.length}', // which page
+          'limit': '$pageSize',
+        },
+      );
+      headers = {'Accept-Encoding': 'gzip'}; // "I can read compressed data"
+    } else {
+      uri = Uri.parse('$serverUrl/items'); // everything, all 60
+      headers = {'Accept-Encoding': 'identity'}; // "do not compress"
+    }
+
     try {
-      await http
-          .post(Uri.parse('$serverUrl/mode?set=$mode'))
-          .timeout(const Duration(seconds: 3));
+      final response = await http
+          .get(uri, headers: headers)
+          .timeout(requestTimeout);
+      if (response.statusCode != 200) throw Exception('status ${response.statusCode}');
+
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final newItems = (body['items'] as List)
+          .map((json) => Item.fromJson(json as Map<String, dynamic>))
+          .toList();
+
+      if (!mounted) return;
+      setState(() {
+        _items.addAll(newItems);
+        _hasMore = _optimized && _items.length < (body['total'] as int);
+        _loading = false;
+      });
     } catch (_) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Couldn't reach the server.")),
-      );
+      setState(() => _loading = false);
+      _toast("Couldn't load items. Is the server running?");
     }
   }
 
-  // One request. Returns the data, or throws a LoadError with a friendly message.
-  Future<Map<String, dynamic>> _fetchOnce() async {
-    final client = http.Client();
-    _client = client; // saved so Cancel can close it
+  // ── Likes ────────────────────────────────────────────────────────────────
+
+  void _like(int id) {
+    if (_liked.contains(id)) return; // one like per item
+    setState(() => _liked.add(id));
+
+    if (!_optimized) {
+      // NAIVE: one request for every tap.
+      unawaited(_sendLikes([id]));
+      return;
+    }
+
+    // OPTIMIZED: put it in a waiting list and send in a batch.
+    setState(() => _pendingLikes.add(id));
+    if (_pendingLikes.length >= batchSize) {
+      _flushLikes(); // flush rule 1: the batch is full
+    } else {
+      // flush rule 2: a timer, started by the first like in the batch
+      _flushTimer ??= Timer(batchInterval, _flushLikes);
+    }
+  }
+
+  // Send everything that is waiting, in ONE request.
+  void _flushLikes() {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    if (_pendingLikes.isEmpty) return;
+
+    final ids = List<int>.from(_pendingLikes);
+    if (mounted) setState(() => _pendingLikes.clear());
+    unawaited(_sendLikes(ids));
+  }
+
+  Future<void> _sendLikes(List<int> ids) async {
     try {
-      final response = await client
-          .get(Uri.parse('$serverUrl/data'))
+      await http
+          .post(
+            Uri.parse('$serverUrl/like'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'ids': ids}),
+          )
           .timeout(requestTimeout);
-      final code = response.statusCode;
-
-      if (code == 200) return jsonDecode(response.body);
-      if (code == 401) {
-        throw LoadError('Please log in again.', canRetry: false);
-      }
-      if (code == 429 || code >= 500) {
-        // Server-side trouble: it may work if we try again.
-        throw LoadError('The server had a problem.', canRetry: true);
-      }
-      // Other 4xx: our request is wrong, retrying won't fix it.
-      throw LoadError('The request was rejected.', canRetry: false);
-    } on TimeoutException {
-      throw LoadError('The server is taking too long.', canRetry: true);
-    } on SocketException {
-      throw LoadError("Can't reach the server.", canRetry: true);
-    } on http.ClientException {
-      throw LoadError("Can't reach the server.", canRetry: true);
-    } finally {
-      client.close();
+    } catch (_) {
+      _toast("Couldn't send likes.");
     }
   }
 
-  Future<bool> _isOffline() async {
-    final results = await Connectivity().checkConnectivity();
-    return results.every((r) => r == ConnectivityResult.none);
-  }
+  // ── Stats / reset / mode ─────────────────────────────────────────────────
 
-  // ── The main flow: check network → request → retry if allowed ───────────
-  Future<void> _load() async {
-    final myRun = ++_runId;
-    setState(() {
-      _loading = true;
-      _error = null;
-      _status = 'Loading...';
-    });
-
-    _slowTimer?.cancel();
-    _slowTimer = Timer(const Duration(seconds: 3), () {
-      if (_loading && myRun == _runId && mounted) {
-        setState(() => _status = 'Still working...');
-      }
-    });
-
-    String? error;
-
-    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
-      // 1. Are we offline? Then don't even try.
-      final offline = await _isOffline();
-      if (myRun != _runId) return; // cancelled
-      if (offline) {
-        error = "You're offline. Turn off airplane mode and try again.";
-        break;
-      }
-
-      // 2. Make the request.
-      try {
-        final data = await _fetchOnce();
-        if (myRun != _runId) return; // cancelled
-        _slowTimer?.cancel();
-        setState(() {
-          _data = data;
-          _loading = false;
-          _status = '';
-        });
-        return; // success, we're done
-      } on LoadError catch (e) {
-        if (myRun != _runId) return; // cancelled
-        error = e.message;
-        if (!e.canRetry) break; // retrying is pointless
-      } catch (_) {
-        if (myRun != _runId) return;
-        error = 'Something went wrong.';
-        break;
-      }
-
-      // 3. Failed but retryable: wait 1s, then 2s, then try again.
-      if (attempt < maxAttempts) {
-        final seconds = 1 << (attempt - 1); // 1, 2, 4...
-        for (var t = seconds; t > 0; t--) {
-          if (myRun != _runId) return;
-          setState(() {
-            _status = 'Retrying in ${t}s '
-                '(attempt ${attempt + 1} of $maxAttempts)...';
-          });
-          await Future<void>.delayed(const Duration(seconds: 1));
-        }
-        if (myRun != _runId) return; // cancelled
-      }
+  Future<void> _refreshStats() async {
+    try {
+      final response = await http
+          .get(Uri.parse('$serverUrl/stats'))
+          .timeout(requestTimeout);
+      final stats = jsonDecode(response.body) as Map<String, dynamic>;
+      if (mounted) setState(() => _stats = stats);
+    } catch (_) {
+      _toast("Couldn't read stats.");
     }
+  }
 
-    // All attempts failed (or we stopped early).
-    _slowTimer?.cancel();
+  Future<void> _reset() async {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    try {
+      await http.post(Uri.parse('$serverUrl/reset')).timeout(requestTimeout);
+    } catch (_) {
+      _toast("Couldn't reach the server.");
+      return;
+    }
+    if (!mounted) return;
     setState(() {
-      _loading = false;
-      _status = '';
-      _error = error;
+      _items.clear();
+      _liked.clear();
+      _pendingLikes.clear();
+      _hasMore = true;
+    });
+    _refreshStats();
+  }
+
+  void _setMode(bool optimized) {
+    _flushLikes(); // do not lose likes that are waiting
+    setState(() {
+      _optimized = optimized;
+      _items.clear();
+      _liked.clear();
+      _hasMore = true;
     });
   }
 
-  void _cancel() {
-    _runId++; // makes the running load stop
-    _client?.close(); // aborts the request in flight
-    _slowTimer?.cancel();
-    setState(() {
-      _loading = false;
-      _status = 'Cancelled.';
-    });
+  // ── Screen ───────────────────────────────────────────────────────────────
+
+  String _kb(Object? bytes) => (((bytes ?? 0) as num) / 1024).toStringAsFixed(1);
+  int _count(String key) => (_stats?[key] ?? 0) as int;
+
+  Widget _statsCard() {
+    final s = _stats;
+    final total = _count('totalBytes');
+    final imagePercent = total == 0 ? 0 : _count('imageBytes') * 100 / total;
+    final style = Theme.of(context).textTheme.bodyMedium;
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: s == null
+            ? Text('Tap "Refresh stats" to read the server counters.', style: style)
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Requests: ${_count('requests')}   '
+                    '(items ${_count('itemRequests')}, '
+                    'images ${_count('imageRequests')}, '
+                    'likes ${_count('likeRequests')})',
+                    style: style,
+                  ),
+                  Text(
+                    'Data sent: ${_kb(s['totalBytes'])} KB   '
+                    '(images ${_kb(s['imageBytes'])} KB = ${imagePercent.toStringAsFixed(0)}%)',
+                    style: style,
+                  ),
+                  Text(
+                    'Item lists: ${_kb(s['jsonBytes'])} KB   '
+                    'Likes received: ${_count('likesReceived')}   '
+                    'Waiting to send: ${_pendingLikes.length}',
+                    style: style,
+                  ),
+                ],
+              ),
+      ),
+    );
   }
 
-  // ── The screen ──────────────────────────────────────────────────────────
+  Widget _itemTile(Item item) {
+    final liked = _liked.contains(item.id);
+    // NAIVE downloads 400 x 400 to show a 64 x 64 box. OPTIMIZED asks for 64.
+    final imageSize = _optimized ? 64 : 400;
+
+    return ListTile(
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Image.network(
+          '$serverUrl/image/${item.id}?size=$imageSize',
+          width: 64,
+          height: 64,
+          fit: BoxFit.cover,
+          cacheWidth: _optimized ? 64 : null, // decode at display size
+          loadingBuilder: (context, child, progress) => progress == null
+              ? child
+              : const SizedBox(
+                  width: 64,
+                  height: 64,
+                  child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+                ),
+          errorBuilder: (context, error, stack) =>
+              const SizedBox(width: 64, height: 64, child: Icon(Icons.broken_image)),
+        ),
+      ),
+      title: Text(item.title),
+      subtitle: Text(
+        item.description == null
+            ? item.category
+            : '${item.category}\n${item.description}',
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+      ),
+      isThreeLine: item.description != null,
+      trailing: IconButton(
+        icon: Icon(
+          liked ? Icons.favorite : Icons.favorite_border,
+          color: liked ? Colors.red : null,
+        ),
+        onPressed: () => _like(item.id),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final data = _data;
+    // optimized: one extra row at the bottom shows a spinner while more pages exist
+    final extraRow = _optimized && _hasMore ? 1 : 0;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Resilient App Lab'),
+        title: const Text('Performance Lab'),
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
+      body: Column(
         children: [
-          // Server mode dropdown (locked while loading)
-          Row(
-            children: [
-              const Text(
-                'Server mode:',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(width: 12),
-              DropdownButton<String>(
-                value: _mode,
-                onChanged: _loading ? null : (m) => _changeMode(m!),
-                items: [
-                  for (final m in modes)
-                    DropdownMenuItem(value: m, child: Text(m)),
-                ],
-              ),
-            ],
-          ),
-
-          // Load / Cancel buttons
-          Row(
-            children: [
-              ElevatedButton(
-                onPressed: _loading ? null : _load,
-                child: const Text('Load'),
-              ),
-              if (_loading) ...[
-                const SizedBox(width: 12),
-                OutlinedButton(onPressed: _cancel, child: const Text('Cancel')),
-              ],
-            ],
-          ),
-
-          // Status line with spinner
-          if (_status.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 12),
-              child: Row(
-                children: [
-                  if (_loading) ...[
-                    const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                  Expanded(child: Text(_status)),
-                ],
-              ),
-            ),
-
-          const SizedBox(height: 16),
-
-          // Error message + Try again
-          if (_error != null) ...[
-            Row(
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Icon(Icons.error_outline, color: Colors.red),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(_error!, style: const TextStyle(color: Colors.red)),
+                SegmentedButton<bool>(
+                  segments: const [
+                    ButtonSegment(value: false, label: Text('Naive')),
+                    ButtonSegment(value: true, label: Text('Optimized')),
+                  ],
+                  selected: {_optimized},
+                  onSelectionChanged: _loading ? null : (s) => _setMode(s.first),
                 ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    OutlinedButton(onPressed: _reset, child: const Text('Reset')),
+                    ElevatedButton(
+                      onPressed: _loading ? null : _startLoad,
+                      child: const Text('Load items'),
+                    ),
+                    OutlinedButton(
+                      onPressed: _refreshStats,
+                      child: const Text('Refresh stats'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                _statsCard(),
               ],
             ),
-            OutlinedButton.icon(
-              onPressed: _loading ? null : _load,
-              icon: const Icon(Icons.refresh),
-              label: const Text('Try again'),
-            ),
-            // We failed, but still have old data to show
-            if (data != null)
-              Container(
-                padding: const EdgeInsets.all(8),
-                margin: const EdgeInsets.only(top: 8),
-                color: Colors.amber.shade100,
-                child: const Text("Showing earlier data (couldn't refresh)"),
-              ),
-          ],
-
-          // The data
-          if (data != null) ...[
-            const SizedBox(height: 8),
-            Text(
-              'Served at: ${data['servedAt']}',
-              style: const TextStyle(fontWeight: FontWeight.bold),
-            ),
-            for (final item in data['items'])
-              ListTile(
-                leading: const Icon(Icons.check_circle_outline),
-                title: Text('$item'),
-                dense: true,
-              ),
-          ],
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: _items.isEmpty
+                ? Center(child: Text(_loading ? 'Loading...' : 'Press "Load items".'))
+                : ListView.builder(
+                    controller: _scroll,
+                    itemCount: _items.length + extraRow,
+                    itemBuilder: (context, index) {
+                      if (index == _items.length) {
+                        return const Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Center(child: CircularProgressIndicator()),
+                        );
+                      }
+                      return _itemTile(_items[index]);
+                    },
+                  ),
+          ),
         ],
       ),
     );
