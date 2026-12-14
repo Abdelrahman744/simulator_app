@@ -11,7 +11,7 @@ The app has two modes:
 | Item fields | Fetches every field, including a long description | Requests only `id`, `title`, and `category` |
 | List loading | Fetches all 60 items in one request | Fetches 10 items at a time while you scroll |
 | JSON transfer | Requests uncompressed JSON | Accepts gzip-compressed JSON |
-| Images | Requests 400 x 400 images for 64 x 64 display slots | Requests 64 x 64 thumbnails |
+| Images | Loads and displays 400 x 400 images | Loads and displays 64 x 64 thumbnails |
 | Likes | Sends one request for each tap | Sends up to five likes together, or flushes after five seconds |
 
 The optimized mode also sends any queued likes when the app goes into the background or when you switch modes. The server's **Refresh stats** display reports request counts and bytes actually sent, including the separate item, image, and like totals. Use **Reset** to clear the server counters before a comparison.

@@ -301,44 +301,74 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Widget _itemTile(Item item) {
     final liked = _liked.contains(item.id);
-    // NAIVE downloads 400 x 400 to show a 64 x 64 box. OPTIMIZED asks for 64.
+    // Make the transfer-size difference visible in the UI too.
     final imageSize = _optimized ? 64 : 400;
+    final displaySize = _optimized ? 64.0 : 400.0;
 
-    return ListTile(
-      leading: ClipRRect(
-        borderRadius: BorderRadius.circular(8),
-        child: Image.network(
-          '$serverUrl/image/${item.id}?size=$imageSize',
-          width: 64,
-          height: 64,
-          fit: BoxFit.cover,
-          cacheWidth: _optimized ? 64 : null, // decode at display size
-          loadingBuilder: (context, child, progress) => progress == null
-              ? child
-              : const SizedBox(
-                  width: 64,
-                  height: 64,
-                  child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Image.network(
+                '$serverUrl/image/${item.id}?size=$imageSize',
+                width: displaySize,
+                height: displaySize,
+                fit: BoxFit.cover,
+                cacheWidth: _optimized ? 64 : null,
+                loadingBuilder: (context, child, progress) => progress == null
+                    ? child
+                    : SizedBox(
+                        width: displaySize,
+                        height: displaySize,
+                        child: const Center(
+                          child: CircularProgressIndicator(strokeWidth: 3),
+                        ),
+                      ),
+                errorBuilder: (context, error, stack) => SizedBox(
+                  width: displaySize,
+                  height: displaySize,
+                  child: const Icon(Icons.broken_image, size: 40),
                 ),
-          errorBuilder: (context, error, stack) =>
-              const SizedBox(width: 64, height: 64, child: Icon(Icons.broken_image)),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              _optimized ? 'Thumbnail · 64 × 64' : 'Full image · 400 × 400',
+              style: Theme.of(context).textTheme.labelMedium,
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(item.title, style: Theme.of(context).textTheme.titleMedium),
+                      Text(
+                        item.description == null
+                            ? item.category
+                            : '${item.category}\n${item.description}',
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: Icon(
+                    liked ? Icons.favorite : Icons.favorite_border,
+                    color: liked ? Colors.red : null,
+                  ),
+                  onPressed: () => _like(item.id),
+                ),
+              ],
+            ),
+          ],
         ),
-      ),
-      title: Text(item.title),
-      subtitle: Text(
-        item.description == null
-            ? item.category
-            : '${item.category}\n${item.description}',
-        maxLines: 3,
-        overflow: TextOverflow.ellipsis,
-      ),
-      isThreeLine: item.description != null,
-      trailing: IconButton(
-        icon: Icon(
-          liked ? Icons.favorite : Icons.favorite_border,
-          color: liked ? Colors.red : null,
-        ),
-        onPressed: () => _like(item.id),
       ),
     );
   }
